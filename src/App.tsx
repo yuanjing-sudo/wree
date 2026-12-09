@@ -267,7 +267,7 @@ export default function App() {
       }
     } catch (err: any) {
       console.error("Stream error:", err);
-      setChatMessages(prev => prev.map(m => m.id === modelMsgId ? { ...m, content: "Error communicating with AI tutor service." } : m));
+      setChatMessages(prev => prev.map(m => m.id === modelMsgId ? { ...m, content: `AI tutor error: ${err?.message || "Unable to reach the AI service."}` } : m));
     } finally {
       setIsChatLoading(false);
     }
