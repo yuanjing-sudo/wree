@@ -2,11 +2,21 @@ import express from "express";
 import { createServer as createViteServer } from "vite";
 import path from "path";
 import { fileURLToPath } from "url";
-import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
+import { GoogleGenAI, Type } from "@google/genai";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 app.use(express.json({ limit: "50mb" }));
+
+// Fail clearly instead of making every AI route return an opaque provider error.
+app.use("/api/gemini", (_req, res, next) => {
+  if (!process.env.GEMINI_API_KEY?.trim()) {
+    return res.status(503).json({
+      error: "AI is not configured. Add GEMINI_API_KEY to the server environment and restart the service."
+    });
+  }
+  next();
+});
 
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY || "",
@@ -153,7 +163,7 @@ Educational Level: ${educationLevel}
 Return structured JSON with title, summary, contentSections, keyDefinitions, and practiceQuestions.`;
 
     const response = await ai.models.generateContent({
-      model: "gemini-4-neon",
+      model: "gemini-4-hydrogen",
       contents: prompt,
       config: {
         systemInstruction: "You are an expert curriculum professor. Return valid JSON matching the requested structure.",
@@ -180,7 +190,20 @@ Return structured JSON with title, summary, contentSections, keyDefinitions, and
                 properties: {
                   term: { type: Type.STRING },
                   definition: { type: Type.STRING }
-                }
+                },
+                required: ["term", "definition"]
+              }
+            },
+            practiceQuestions: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  question: { type: Type.STRING },
+                  answer: { type: Type.STRING },
+                  explanation: { type: Type.STRING }
+                },
+                required: ["question", "answer", "explanation"]
               }
             }
           }
@@ -220,10 +243,15 @@ app.post("/api/gemini/decide", async (req, res) => {
 app.post("/api/gemini/generate-image", async (req, res) => {
   try {
     const { prompt, aspectRatio = "1:1" } = req.body;
+    if (!prompt?.trim()) {
+      return res.status(400).json({ error: "An image prompt is required." });
+    }
+
     const response = await ai.models.generateContent({
       model: "gemini-nano-banana-3",
       contents: prompt,
       config: {
+        responseModalities: ["TEXT", "IMAGE"],
         imageConfig: { aspectRatio }
       }
     });
@@ -241,6 +269,37 @@ app.post("/api/gemini/generate-image", async (req, res) => {
     res.json({ text: response.text, imageUrl });
   } catch (error: any) {
     console.error("Error in image generation:", error);
+    res.status(500).json({ error: formatApiError(error) });
+  }
+});
+
+
+// 7. Specialised AI Study Tools (essay, mathematics, and code)
+app.post("/api/gemini/specialized-assist", async (req, res) => {
+  try {
+    const { taskType = "essay", inputContent, educationLevel = "High School" } = req.body;
+    if (typeof inputContent !== "string" || !inputContent.trim()) {
+      return res.status(400).json({ error: "Please enter content for the AI tool to work on." });
+    }
+
+    const taskInstructions: Record<string, string> = {
+      essay: "Give constructive essay feedback: assess the argument, structure, evidence, clarity, and grammar. Explain improvements and provide a short revised example only where useful. Preserve the student's own voice.",
+      math: "Solve the mathematics problem step by step. Show the reasoning, define symbols, check the result, and point out common mistakes.",
+      code: "Review the code or programming question. Identify bugs, explain why they occur, and provide a corrected, readable solution with a brief explanation."
+    };
+    const instructions = taskInstructions[String(taskType)] || taskInstructions.essay;
+
+    const response = await ai.models.generateContent({
+      model: "gemini-4-hydrogen",
+      contents: inputContent,
+      config: {
+        systemInstruction: `You are EDUAI, a careful educational assistant for a ${educationLevel} student. ${instructions} Be accurate, age-appropriate, and explicit when information is uncertain.`
+      }
+    });
+
+    res.json({ text: response.text || "The model returned an empty response." });
+  } catch (error: any) {
+    console.error("Error in specialised AI tool:", error);
     res.status(500).json({ error: formatApiError(error) });
   }
 });
