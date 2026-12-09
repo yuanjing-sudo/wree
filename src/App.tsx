@@ -224,31 +224,46 @@ export default function App() {
         })
       });
 
-      if (!res.body) throw new Error("No response body for stream");
+      if (!res.ok) {
+        const errorData = await res.json().catch(() => ({}));
+        throw new Error(errorData.error || `AI request failed (${res.status}).`);
+      }
+      if (!res.body) throw new Error("The AI service returned an empty stream.");
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let accumulatedText = "";
+      let buffer = "";
+      let streamFinished = false;
 
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        const chunkStr = decoder.decode(value, { stream: true });
-        const lines = chunkStr.split("\n");
-        for (const line of lines) {
-          if (line.startsWith("data: ")) {
-            const dataStr = line.replace("data: ", "").trim();
-            if (dataStr === "[DONE]") break;
-            try {
-              const parsed = JSON.parse(dataStr);
-              if (parsed.text) {
-                accumulatedText += parsed.text;
-                setChatMessages(prev => prev.map(m => m.id === modelMsgId ? { ...m, content: accumulatedText } : m));
-              }
-            } catch (e) {
-              // ignore parse errors on partial chunks
-            }
-          }
+      const processSseFrame = (frame: string) => {
+        const data = frame.split("\n")
+          .filter(line => line.startsWith("data:"))
+          .map(line => line.slice(5).trim())
+          .join("\n");
+        if (!data) return;
+        if (data === "[DONE]") {
+          streamFinished = true;
+          return;
         }
+        const parsed = JSON.parse(data);
+        if (parsed.error) throw new Error(parsed.error);
+        if (parsed.text) {
+          accumulatedText += parsed.text;
+          setChatMessages(prev => prev.map(m => m.id === modelMsgId ? { ...m, content: accumulatedText } : m));
+        }
+      };
+
+      while (!streamFinished) {
+        const { value, done } = await reader.read();
+        buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+        const frames = buffer.split("\n\n");
+        buffer = frames.pop() || "";
+        for (const frame of frames) processSseFrame(frame);
+        if (done) break;
+      }
+      if (buffer.trim()) processSseFrame(buffer);
+      if (!accumulatedText.trim()) {
+        throw new Error("The AI service completed without returning any text.");
       }
     } catch (err: any) {
       console.error("Stream error:", err);
@@ -270,9 +285,14 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ text: textToEmbed })
       });
-      const embedData = await embedRes.json();
-      if (embedData.embedding) {
-        setDocumentEmbeddings(embedData.embedding);
+      if (embedRes.ok) {
+        const embedData = await embedRes.json();
+        if (Array.isArray(embedData.embedding) && embedData.embedding.length > 0) {
+          setDocumentEmbeddings(embedData.embedding);
+        }
+      } else {
+        // Embeddings are an optional enhancement; document analysis must still run.
+        console.warn("Embedding generation unavailable; continuing with direct document analysis.");
       }
 
       // 2. Run document analysis with page-level citations
@@ -286,8 +306,8 @@ export default function App() {
         })
       });
       const data = await res.json();
-      if (data.error) throw new Error(data.error);
-      setAnalyzerResult(data.text);
+      if (!res.ok || data.error) throw new Error(data.error || `Document analysis failed (${res.status}).`);
+      setAnalyzerResult(data.text || "The AI returned an empty analysis.");
     } catch (err: any) {
       console.error(err);
       alert("Error analyzing document: " + err.message);
@@ -311,7 +331,7 @@ export default function App() {
         })
       });
       const data = await res.json();
-      if (data.error) throw new Error(data.error);
+      if (!res.ok || data.error) throw new Error(data.error || `Content generation failed (${res.status}).`);
       setStudioResult(data);
     } catch (err: any) {
       console.error(err);
@@ -862,13 +882,20 @@ export default function App() {
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 shadow-sm space-y-4">
               <h3 className="text-lg font-bold">Banana-3 Image Studio</h3>
               <input type="text" value={imagePrompt} onChange={(e) => setImagePrompt(e.target.value)} placeholder="Prompt..." className="w-full text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3" />
-              <button onClick={async () => {
+              <button disabled={imageGenLoading || !imagePrompt.trim()} onClick={async () => {
                 setImageGenLoading(true);
-                const res = await fetch("/api/gemini/generate-image", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt: imagePrompt }) });
-                const data = await res.json();
-                setGeneratedImageUrl(data.imageUrl);
-                setImageGenLoading(false);
-              }} className="py-3 px-6 bg-indigo-600 text-white rounded-xl text-sm font-semibold">Generate</button>
+                try {
+                  const res = await fetch("/api/gemini/generate-image", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt: imagePrompt, aspectRatio: imageAspectRatio }) });
+                  const data = await res.json();
+                  if (!res.ok || data.error) throw new Error(data.error || `Image generation failed (${res.status}).`);
+                  if (!data.imageUrl) throw new Error("The image model did not return an image. Try a more specific prompt.");
+                  setGeneratedImageUrl(data.imageUrl);
+                } catch (err: any) {
+                  alert("Image generation failed: " + err.message);
+                } finally {
+                  setImageGenLoading(false);
+                }
+              }} className="py-3 px-6 bg-indigo-600 text-white rounded-xl text-sm font-semibold disabled:opacity-50">{imageGenLoading ? "Generating..." : "Generate"}</button>
               {generatedImageUrl && <img src={generatedImageUrl} alt="Generated" className="mt-4 rounded-xl max-w-md w-full" />}
             </div>
           )}
@@ -878,8 +905,14 @@ export default function App() {
               <h3 className="text-lg font-bold">Decisions API Rubric Scoring</h3>
               <textarea rows={4} value={decisionInput} onChange={(e) => setDecisionInput(e.target.value)} className="w-full text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl p-4"></textarea>
               <button onClick={async () => {
-                const res = await fetch("/api/gemini/decide", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ input: decisionInput }) });
-                setDecisionResult(await res.json());
+                try {
+                  const res = await fetch("/api/gemini/decide", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ input: decisionInput }) });
+                  const data = await res.json();
+                  if (!res.ok || data.error) throw new Error(data.error || `Evaluation failed (${res.status}).`);
+                  setDecisionResult(data);
+                } catch (err: any) {
+                  alert("Evaluation failed: " + err.message);
+                }
               }} className="py-3 px-6 bg-indigo-600 text-white rounded-xl text-sm font-semibold">Evaluate</button>
               {decisionResult && decisionResult.answers && <p className="font-semibold mt-4">Score: {Math.round((decisionResult.answers.is_correct?.noul || 0) * 100)}%</p>}
             </div>
@@ -890,9 +923,14 @@ export default function App() {
               <h3 className="font-semibold text-lg">Specialised AI Tools</h3>
               <textarea rows={5} value={toolInput} onChange={(e) => setToolInput(e.target.value)} placeholder="Enter problem..." className="w-full text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl p-4"></textarea>
               <button onClick={async () => {
-                const res = await fetch("/api/gemini/specialized-assist", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ taskType: "essay", inputContent: toolInput }) });
-                const d = await res.json();
-                setToolOutput(d.text);
+                try {
+                  const res = await fetch("/api/gemini/specialized-assist", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ taskType: toolTab, inputContent: toolInput, educationLevel }) });
+                  const d = await res.json();
+                  if (!res.ok || d.error) throw new Error(d.error || `AI tool failed (${res.status}).`);
+                  setToolOutput(d.text || "The AI returned an empty response.");
+                } catch (err: any) {
+                  setToolOutput("AI tool error: " + err.message);
+                }
               }} className="py-3 px-6 bg-indigo-600 text-white rounded-xl text-sm font-semibold">Run</button>
               {toolOutput && <p className="text-sm whitespace-pre-wrap mt-4">{toolOutput}</p>}
             </div>
