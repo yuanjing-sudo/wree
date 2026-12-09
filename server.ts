@@ -8,6 +8,14 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 app.use(express.json({ limit: "50mb" }));
 
+app.get("/api/health", (_req, res) => {
+  res.json({
+    status: "ok",
+    service: "EDUAI",
+    aiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim())
+  });
+});
+
 // Fail clearly instead of making every AI route return an opaque provider error.
 app.use("/api/gemini", (_req, res, next) => {
   if (!process.env.GEMINI_API_KEY?.trim()) {
